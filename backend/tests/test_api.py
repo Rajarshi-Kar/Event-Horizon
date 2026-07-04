@@ -13,8 +13,37 @@ def client(tmp_path, monkeypatch):
     return TestClient(app)
 
 
-def test_create_and_get_topic(client: TestClient):
+@pytest.fixture
+def auth_headers(client: TestClient):
+    resp = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_login_succeeds_with_seeded_admin(client: TestClient):
+    resp = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["role"] == "admin"
+    assert body["access_token"]
+
+
+def test_login_rejects_bad_password(client: TestClient):
+    resp = client.post("/api/auth/login", json={"username": "admin", "password": "wrong"})
+    assert resp.status_code == 401
+
+
+def test_create_topic_requires_auth(client: TestClient):
     resp = client.post("/api/topics", json={"name": "orders", "num_partitions": 2, "replication_factor": 2})
+    assert resp.status_code == 401
+
+
+def test_create_and_get_topic(client: TestClient, auth_headers: dict):
+    resp = client.post(
+        "/api/topics",
+        json={"name": "orders", "num_partitions": 2, "replication_factor": 2},
+        headers=auth_headers,
+    )
     assert resp.status_code == 201
     body = resp.json()
     assert body["name"] == "orders"
@@ -24,8 +53,12 @@ def test_create_and_get_topic(client: TestClient):
     assert resp.status_code == 200
 
 
-def test_produce_and_consume_roundtrip(client: TestClient):
-    client.post("/api/topics", json={"name": "orders", "num_partitions": 1, "replication_factor": 1})
+def test_produce_and_consume_roundtrip(client: TestClient, auth_headers: dict):
+    client.post(
+        "/api/topics",
+        json={"name": "orders", "num_partitions": 1, "replication_factor": 1},
+        headers=auth_headers,
+    )
     resp = client.post("/api/topics/orders/partitions/0/produce", json={"value": "hello world"})
     assert resp.status_code == 200
     assert resp.json()["offset"] == 0
@@ -36,8 +69,12 @@ def test_produce_and_consume_roundtrip(client: TestClient):
     assert records[0]["value"] == "hello world"
 
 
-def test_consumer_group_join_and_lag(client: TestClient):
-    client.post("/api/topics", json={"name": "orders", "num_partitions": 2, "replication_factor": 1})
+def test_consumer_group_join_and_lag(client: TestClient, auth_headers: dict):
+    client.post(
+        "/api/topics",
+        json={"name": "orders", "num_partitions": 2, "replication_factor": 1},
+        headers=auth_headers,
+    )
     resp = client.post(
         "/api/consumer-groups/g1/join?topic=orders", json={"member_id": "consumer-a"}
     )
@@ -53,6 +90,14 @@ def test_dashboard_summary(client: TestClient):
     assert "active_brokers" in resp.json()
 
 
-def test_delete_missing_topic_404(client: TestClient):
-    resp = client.delete("/api/topics/does-not-exist")
+def test_delete_missing_topic_404(client: TestClient, auth_headers: dict):
+    resp = client.delete("/api/topics/does-not-exist", headers=auth_headers)
     assert resp.status_code == 404
+
+
+def test_cluster_controller_endpoint(client: TestClient):
+    resp = client.get("/api/cluster/controller")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["controller_id"] in {1, 2, 3}
+    assert len(body["nodes"]) == 3

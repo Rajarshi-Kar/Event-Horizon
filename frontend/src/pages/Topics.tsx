@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Plus, Trash2, Search } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Plus, Trash2, Search, Lock } from 'lucide-react';
 import { api } from '../api/client';
+import { useAuth } from '../auth/AuthContext';
 
 export function Topics() {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const { token } = useAuth();
   const [search, setSearch] = useState('');
   const [showCreate, setShowCreate] = useState(false);
 
@@ -31,10 +34,10 @@ export function Topics() {
       <div className="flex items-center justify-between">
         <h1 className="text-xl font-semibold">Topics</h1>
         <button
-          onClick={() => setShowCreate(true)}
+          onClick={() => (token ? setShowCreate(true) : navigate('/login'))}
           className="flex items-center gap-1.5 bg-accent text-white text-sm font-medium px-3 py-2 rounded-lg hover:opacity-90 transition-opacity duration-150"
         >
-          <Plus size={15} /> Create Topic
+          {token ? <Plus size={15} /> : <Lock size={15} />} Create Topic
         </button>
       </div>
 
@@ -78,7 +81,7 @@ export function Topics() {
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     <button
-                      onClick={() => deleteMutation.mutate(topic.name)}
+                      onClick={() => (token ? deleteMutation.mutate(topic.name) : navigate('/login'))}
                       className="text-text-secondary hover:text-danger transition-colors duration-150"
                     >
                       <Trash2 size={15} />

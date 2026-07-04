@@ -1,4 +1,4 @@
-import { NavLink, Outlet } from 'react-router-dom';
+import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
   LayoutGrid,
   Server,
@@ -11,7 +11,9 @@ import {
   Settings,
   Search,
   Bell,
+  LogOut,
 } from 'lucide-react';
+import { useAuth } from '../auth/AuthContext';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Cluster', icon: LayoutGrid, end: true },
@@ -26,6 +28,9 @@ const NAV_ITEMS = [
 ];
 
 export function Layout() {
+  const { token, role, logout } = useAuth();
+  const navigate = useNavigate();
+
   return (
     <div className="flex h-screen bg-bg text-text">
       <aside className="w-60 shrink-0 border-r border-border bg-card flex flex-col">
@@ -66,9 +71,28 @@ export function Layout() {
               <span>Search...</span>
             </div>
             <Bell size={17} className="text-text-secondary" />
-            <div className="w-7 h-7 rounded-full bg-accent/20 flex items-center justify-center text-xs font-medium text-accent">
-              EH
-            </div>
+            {token ? (
+              <button
+                onClick={() => {
+                  logout();
+                  navigate('/login');
+                }}
+                className="flex items-center gap-1.5 text-xs text-text-secondary hover:text-danger transition-colors duration-150"
+                title={`Signed in as ${role}`}
+              >
+                <div className="w-7 h-7 rounded-full bg-accent/20 flex items-center justify-center text-xs font-medium text-accent">
+                  {role?.slice(0, 2).toUpperCase() ?? 'EH'}
+                </div>
+                <LogOut size={14} />
+              </button>
+            ) : (
+              <button
+                onClick={() => navigate('/login')}
+                className="text-xs font-medium text-accent hover:underline"
+              >
+                Sign in
+              </button>
+            )}
           </div>
         </header>
 

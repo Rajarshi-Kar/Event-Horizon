@@ -20,9 +20,9 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
-API docs at `http://localhost:8000/docs`. Backend tests: `pytest -q` (20 tests, no external
-services required — Postgres/Redis are only needed for auth/background-job features, not yet
-wired into the request path).
+API docs at `http://localhost:8000/docs`. Backend tests: `pytest -q` (41 tests, no external services
+required — Postgres/Redis are only needed for future background-job/persistence features, not yet
+wired into the request path). Default seeded login is `admin` / `admin`.
 
 ### Frontend
 
@@ -48,21 +48,30 @@ backend/app/
   storage/      append-only log segments, sparse offset index, binary record format
   partition/    per-partition metadata (leader, replicas, ISR)
   topic/        topic creation and partition assignment
+  consensus/    from-scratch Raft implementation + Raft-elected cluster controller
   replication/  leader/follower replication simulation, broker heartbeats
   consumer/     consumer group membership, partition assignment, offset commits
+  network/      custom length-prefixed binary TCP protocol + asyncio server/client
+  auth/         JWT auth (bcrypt password hashing, HS256 tokens, seeded admin user)
+  metrics/      Prometheus counters/gauges incremented on the request path
   broker/       Broker: composes all of the above into one entry point
   api/          FastAPI routers (REST + WebSocket) — the only surface the frontend talks to
 frontend/src/
-  api/          typed fetch client
+  api/          typed fetch client (attaches JWT bearer token automatically)
+  auth/         AuthContext (login/logout, token persisted in localStorage)
+  hooks/        useClusterStatsSocket — rolling WebSocket sample buffer for live charts
   components/   Layout (sidebar/topnav), shared UI (StatCard, ...)
-  pages/        Dashboard, Topics, Topic Detail, Brokers, Consumer Groups, Message Explorer
+  pages/        Dashboard (live Recharts), Topics, Topic Detail, Brokers, Replication
+                (Raft node states), Consumer Groups, Message Explorer, Login
 ```
 
 ## Status
 
 This is a learning project built incrementally. Implemented: storage engine with crash recovery,
-topic/partition management, simulated pull-based replication with ISR tracking, consumer-group
-rebalancing, a full REST + WebSocket API, and a dashboard UI covering the primary pages from
-`design.md`. Not yet implemented: real Raft-based controller election (leader election here is a
-simplified deterministic ISR pick), JWT auth wiring, Celery background jobs, and Postgres-backed
-persistence of cluster metadata (currently in-memory).
+topic/partition management, a from-scratch Raft consensus module electing the cluster controller,
+simulated pull-based replication with ISR tracking and Raft-committed failover, consumer-group
+rebalancing, a custom binary TCP protocol for the producer/consumer data path (separate from the
+REST management API), JWT authentication, Prometheus metrics wired into the request path, and a
+dashboard UI with live WebSocket-driven charts and a login flow. Not yet implemented: Celery
+background jobs and Postgres-backed persistence of cluster metadata (currently in-memory —
+Postgres/Redis are provisioned in Docker Compose but not yet wired into the request path).

@@ -9,8 +9,12 @@ import type {
 const BASE = '/api';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const token = localStorage.getItem('eh_token');
   const res = await fetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     ...options,
   });
   if (!res.ok) {
@@ -49,4 +53,10 @@ export const api = {
   listConsumerGroups: () => request<ConsumerGroupView[]>('/consumer-groups'),
 
   dashboardSummary: () => request<DashboardSummary>('/dashboard/summary'),
+
+  clusterController: () =>
+    request<{
+      controller_id: number | null;
+      nodes: { node_id: number; state: string; term: number; is_controller: boolean }[];
+    }>('/cluster/controller'),
 };

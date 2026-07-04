@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.deps import get_broker
 from app.api.schemas import CreateTopicRequest, PartitionView, TopicView
+from app.auth.deps import get_current_user
 from app.broker.core import Broker
 from app.topic.manager import TopicAlreadyExistsError, TopicNotFoundError
 
@@ -37,7 +38,11 @@ def list_topics(broker: Broker = Depends(get_broker)):
 
 
 @router.post("", response_model=TopicView, status_code=201)
-def create_topic(payload: CreateTopicRequest, broker: Broker = Depends(get_broker)):
+def create_topic(
+    payload: CreateTopicRequest,
+    broker: Broker = Depends(get_broker),
+    _user=Depends(get_current_user),
+):
     try:
         broker.create_topic(
             payload.name, payload.num_partitions, payload.replication_factor, payload.retention_ms
@@ -58,7 +63,11 @@ def get_topic(topic_name: str, broker: Broker = Depends(get_broker)):
 
 
 @router.delete("/{topic_name}", status_code=204)
-def delete_topic(topic_name: str, broker: Broker = Depends(get_broker)):
+def delete_topic(
+    topic_name: str,
+    broker: Broker = Depends(get_broker),
+    _user=Depends(get_current_user),
+):
     try:
         broker.topic_manager.delete_topic(topic_name)
     except TopicNotFoundError:

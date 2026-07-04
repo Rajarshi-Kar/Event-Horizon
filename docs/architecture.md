@@ -6,15 +6,17 @@ append-only, partitioned, replicated commit log with consumer-group based parall
 ## Layers (top to bottom)
 
 ```
-Frontend (React) --REST/WebSocket--> Broker (FastAPI)
-                                        |
-                                   Topic Manager       -- creates topics, assigns partitions to brokers
-                                        |
-                                   Partition Manager    -- owns one PartitionLog per (topic, partition)
-                                        |
-                                   Storage Engine       -- append-only segments + sparse offset index
-                                        |
-                                   Replication Layer    -- leader/follower fetch simulation, ISR tracking
+Frontend (React)  --REST + JWT / WebSocket-->  Broker (FastAPI)   --raw TCP-->  Broker (asyncio socket server)
+                                                     |
+                                                Cluster Controller  -- Raft-elected; commits partition-leader changes
+                                                     |
+                                                Topic Manager       -- creates topics, assigns partitions to brokers
+                                                     |
+                                                Partition Manager    -- owns one PartitionLog per (topic, partition)
+                                                     |
+                                                Storage Engine       -- append-only segments + sparse offset index
+                                                     |
+                                                Replication Layer    -- leader/follower fetch simulation, ISR tracking
 ```
 
 ### Storage Engine (`app/storage`)
@@ -40,6 +42,20 @@ Frontend (React) --REST/WebSocket--> Broker (FastAPI)
   leader is `broker[N % broker_count]`), matching Kafka's default assignor behavior when there's no
   rack awareness configured.
 
+### Consensus (`app/consensus`)
+
+- `raft.py` is a from-scratch implementation of the Raft consensus algorithm — the same algorithm
+  KRaft (Kafka's ZooKeeper-replacement controller quorum) is built on. It implements randomized
+  election timeouts, the `RequestVote` RPC with Raft's "candidate's log must be at least as
+  up-to-date" safety check, and `AppendEntries` used for both heartbeats and log replication with
+  majority-based commit-index advancement. `RaftCluster` wires multiple `RaftNode`s together
+  in-process (simulating RPC via direct calls) so elections, split votes, term advancement, and log
+  replication can all be exercised deterministically in unit tests without flaky timing or sockets.
+- `controller.py`'s `ClusterController` wraps a `RaftCluster` and is the one authority allowed to
+  reassign a partition's leader: `propose_leader_change` replicates the decision through the Raft
+  log (so every controller-eligible node agrees on the same leadership history) before applying it
+  to `PartitionMetadata`.
+
 ### Replication (`app/replication`)
 
 - `PartitionReplicator` simulates Kafka's pull-based replication: followers advance their fetch
@@ -47,9 +63,10 @@ Frontend (React) --REST/WebSocket--> Broker (FastAPI)
   than `max_lag_records` behind or hasn't been heard from within `max_lag_ms` — mirroring Kafka's
   historical `replica.lag.max.messages` / `replica.lag.time.max.ms` configs.
 - `HeartbeatMonitor` tracks per-broker liveness; a broker that misses its heartbeat window is
-  considered dead, which triggers `elect_new_leader()` on any partition it led (promoting the
-  lowest-numbered remaining ISR member — a simple, deterministic policy sufficient for a learning
-  system without a full Raft implementation).
+  considered dead. `Broker.check_broker_failures` then asks the `ClusterController` to reassign
+  leadership for any partition that broker led — the ISR-based candidate (see
+  `PartitionMetadata.candidate_for_new_leader`) is chosen locally but the assignment itself is
+  committed through Raft, not applied unilaterally.
 
 ### Consumer groups (`app/consumer`)
 
@@ -59,12 +76,38 @@ Frontend (React) --REST/WebSocket--> Broker (FastAPI)
 - Committed offsets are tracked per partition so consumer lag (`high_water_mark - committed_offset`)
   can be reported to the dashboard.
 
+### Networking (`app/network`)
+
+- `protocol.py` defines a small length-prefixed binary wire protocol (`[4-byte length][1-byte
+  opcode][payload]`) for the raw producer/consumer data path — distinct from the JSON-over-HTTP
+  management API, the same way real Kafka clients never speak HTTP to the broker for produce/fetch.
+- `server.py` is an `asyncio` TCP server (`BrokerTcpServer`) that dispatches `PRODUCE`/`FETCH`
+  frames against the shared `Broker`; `client.py` is a matching asyncio client used both by tests
+  and as the basis for a future CLI producer/consumer tool.
+
+### Auth (`app/auth`)
+
+- Passwords are hashed with bcrypt (via passlib); sessions are stateless HS256 JWTs
+  (`security.py`). `UserStore` seeds a default `admin/admin` account so the dashboard is usable
+  immediately. Topic-mutating endpoints (`POST/DELETE /api/topics`) require a valid bearer token via
+  the `get_current_user` FastAPI dependency; a `require_admin` variant exists for admin-only routes.
+
+### Metrics & logging (`app/metrics`, `app/core/logging.py`)
+
+- `app/metrics/registry.py` defines Prometheus counters/gauges/histograms (messages
+  produced/consumed, produce latency, ISR size, consumer lag, brokers alive) that are incremented
+  directly on the request path in `Broker.produce`/`consume`, not just computed at scrape time —
+  so `/metrics` reflects true cumulative totals between scrapes.
+- `app/core/logging.py` configures `structlog` for structured (JSON-renderable) log lines with
+  consistent key-value fields (e.g. `event=message_produced topic=orders partition=0 offset=42`)
+  instead of free-form strings.
+
 ### API layer (`app/api`)
 
-FastAPI routers expose topics, produce/consume, consumer-group, broker, and metrics endpoints. The
-API is the *only* way the frontend talks to the broker — it never sees segment files, mmap buffers,
-or internal replication bookkeeping. A WebSocket endpoint (`/ws/cluster-stats`) pushes live cluster
-stats once a second for the dashboard's real-time charts.
+FastAPI routers expose auth, topics, produce/consume, consumer-group, broker, cluster/controller,
+and metrics endpoints. The API is the *only* way the frontend talks to the broker — it never sees
+segment files, mmap buffers, or internal replication bookkeeping. A WebSocket endpoint
+(`/ws/cluster-stats`) pushes live cluster stats once a second for the dashboard's real-time charts.
 
 ## Why these design choices
 
@@ -76,3 +119,10 @@ stats once a second for the dashboard's real-time charts.
   simplifies backpressure — this is why Kafka chose it over push-based replication.
 - **ISR-based leader election over "any replica can lead"**: guarantees no committed message is
   lost on failover, since only replicas known to be caught up are eligible.
+- **Raft for controller election over ad-hoc heuristics**: a single Raft-elected controller commits
+  every leadership change through a replicated log, so all brokers observe the same order of
+  reassignments — this is what makes ISR-based failover safe under concurrent broker failures,
+  and is exactly the problem KRaft was introduced to solve in real Kafka.
+- **Custom binary TCP protocol for data-path traffic over reusing HTTP**: framing overhead and
+  request/response semantics differ enough between "manage a cluster" and "stream millions of
+  small records" that Kafka (and this project) treat them as separate protocols on separate ports.

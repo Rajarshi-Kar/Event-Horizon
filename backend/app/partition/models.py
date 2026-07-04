@@ -31,12 +31,26 @@ class PartitionMetadata:
         if broker_id in self.replicas:
             self.isr.add(broker_id)
 
-    def elect_new_leader(self) -> int | None:
-        """Pick a new leader from the ISR, excluding the current (presumed dead) leader."""
+    def candidate_for_new_leader(self) -> int | None:
+        """Pick the next leader from the ISR, excluding the current (presumed dead) leader,
+        without mutating state — the actual assignment is committed through Raft
+        (see `ClusterController.propose_leader_change`) so every controller-eligible
+        node agrees on the same leadership history.
+        """
         candidates = sorted(b for b in self.isr if b != self.leader)
-        if not candidates:
+        return candidates[0] if candidates else None
+
+    def elect_new_leader(self) -> int | None:
+        """Pick a new leader from the ISR and apply it directly (no consensus).
+
+        Kept for callers that don't have a `ClusterController` wired in (e.g.
+        standalone replicator tests); production failover goes through
+        `ClusterController.propose_leader_change` instead.
+        """
+        candidate = self.candidate_for_new_leader()
+        if candidate is None:
             return None
-        self.leader = candidates[0]
+        self.leader = candidate
         self.leader_epoch += 1
         return self.leader
 
