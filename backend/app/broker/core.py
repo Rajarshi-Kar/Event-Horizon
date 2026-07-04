@@ -1,0 +1,80 @@
+"""Broker: the top-level object composing topic/partition/replication/consumer
+subsystems. This is the single entry point the API layer talks to; it never
+exposes storage internals (segments, mmap buffers, etc.) directly.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from app.consumer.manager import ConsumerGroupManager
+from app.partition.manager import PartitionManager
+from app.replication.heartbeat import HeartbeatMonitor
+from app.replication.replicator import PartitionReplicator
+from app.topic.manager import TopicManager, TopicNotFoundError
+
+
+@dataclass
+class BrokerInfo:
+    broker_id: int
+    host: str
+    port: int
+    started_at_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+
+class Broker:
+    def __init__(
+        self,
+        broker_id: int,
+        data_dir: Path,
+        cluster_broker_ids: list[int] | None = None,
+        segment_max_bytes: int = 64 * 1024 * 1024,
+        heartbeat_timeout_ms: int = 9000,
+    ):
+        self.info = BrokerInfo(broker_id=broker_id, host="localhost", port=9092 + broker_id)
+        self.cluster_broker_ids = cluster_broker_ids or [broker_id]
+
+        self.partition_manager = PartitionManager(data_dir, segment_max_bytes)
+        self.topic_manager = TopicManager(self.partition_manager, self.cluster_broker_ids)
+        self.consumer_groups = ConsumerGroupManager()
+        self.heartbeats = HeartbeatMonitor(timeout_ms=heartbeat_timeout_ms)
+        self._replicators: dict[tuple[str, int], PartitionReplicator] = {}
+
+        for bid in self.cluster_broker_ids:
+            self.heartbeats.register(bid)
+
+    def create_topic(self, name: str, num_partitions: int, replication_factor: int, retention_ms: int):
+        topic = self.topic_manager.create_topic(name, num_partitions, replication_factor, retention_ms)
+        for partition in topic.partitions.values():
+            self._replicators[(name, partition.partition_id)] = PartitionReplicator(
+                self.partition_manager, partition
+            )
+        return topic
+
+    def produce(self, topic: str, partition_id: int, value: bytes, key: bytes | None = None) -> int:
+        offset = self.partition_manager.append(topic, partition_id, value, key=key)
+        replicator = self._replicators.get((topic, partition_id))
+        if replicator:
+            replicator.replicate_once()
+        return offset
+
+    def consume(self, topic: str, partition_id: int, offset: int, max_records: int = 500):
+        return self.partition_manager.read(topic, partition_id, offset, max_records=max_records)
+
+    def high_water_mark(self, topic: str, partition_id: int) -> int:
+        return self.partition_manager.high_water_mark(topic, partition_id)
+
+    def replicator_for(self, topic: str, partition_id: int) -> PartitionReplicator | None:
+        return self._replicators.get((topic, partition_id))
+
+    def heartbeat(self, broker_id: int) -> None:
+        self.heartbeats.heartbeat(broker_id)
+
+    def check_broker_failures(self) -> list[int]:
+        dead = self.heartbeats.check_timeouts()
+        for broker_id in dead:
+            for (topic, pid), replicator in self._replicators.items():
+                if replicator.metadata.leader == broker_id:
+                    replicator.handle_leader_failure()
+        return dead
